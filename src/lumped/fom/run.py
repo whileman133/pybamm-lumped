@@ -139,7 +139,9 @@ def simulate(spec: CellSpec, sim: SimData | dict, opts: RunOptions | None = None
     out : dict
         FOMout fields: time, Iapp, Ides, Vcell, T, SOC, negSOC, posSOC, Phise,
         Phie, Thetae, Ifdl, negIf, posIf, neg/pos per-material fields, xLocs,
-        Tcell (thermal) and status fields (termination, message, wallTime).
+        Tcell (thermal), thermal (a linear thermal model: T, the states [degC],
+        Q, the heat [W], and Tenv, the environments [degC], per sample) and
+        status fields (termination, message, wallTime).
 
     Notes
     -----
@@ -408,6 +410,12 @@ def _register_outputs(model: FOMModel) -> dict:
         v["Tcell"] = model.Tc
         v["Tcell left"] = pybamm.boundary_value(model.Tc, "left")
         v["Tcell right"] = pybamm.boundary_value(model.Tc, "right")
+    elif model.options.linear_thermal is not None:
+        v["Tcell [K]"] = model.Tc
+        v["T_thermal [K]"] = model.Tth
+        v["Qheat [W]"] = model.Qheat
+        for k, T in enumerate(model.Tenv):
+            v[f"Tenv {k} [K]"] = T + 0 * pybamm.t
     model.variables.update(v)
     return {k: None for k in v}
 
@@ -476,6 +484,10 @@ def _fomout(model: FOMModel, rows, times, outvars) -> dict:
         out["Tcell"] = Tc
         xl["Tcell"] = xe
         out["T"] = Tc[:, -1]
+    elif model.options.linear_thermal is not None:
+        out["T"] = A("Tcell [K]") - 273.15
+        env = [A(f"Tenv {k} [K]") - 273.15 for k in range(len(model.Tenv))]
+        out["thermal"] = {"T": A("T_thermal [K]") - 273.15, "Q": A("Qheat [W]"), "Tenv": np.column_stack(env)}
     else:
         out["T"] = A("Tamb [K]") - 273.15
     out["xLocs"] = xl

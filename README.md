@@ -192,6 +192,13 @@ What the model covers:
 - The lumped thermal model (`addThermalModel.m`) and the charge limits
   (`addChargeLimits.m`): Vmax, φse at the neg/sep and sep/pos boundaries, θe at the
   current collectors (a PI controller on the current), and an SOC stop.
+- A linear thermal model of the whole cell instead of the lumped one
+  (`Options(linear_thermal=LinearThermal(...))`, or `linearThermal` in the options
+  JSON): x' = A x + B [Q; Tenv], driven by the cell's total heat Q, with each
+  environment fixed or at the ambient. The electrochemistry runs at its mean
+  temperature. The toolbox sends the full finite-volume model of a pouch cell's
+  plane (`leo.fullThermal`, 1200 states), and FOMout gains `thermal` (T, Q, Tenv
+  per sample).
 
 Validation and differences from COMSOL:
 

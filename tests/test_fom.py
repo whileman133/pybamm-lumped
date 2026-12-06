@@ -9,12 +9,13 @@ from pathlib import Path
 import numpy as np
 import pybamm
 import pytest
+import scipy.sparse as sp
 from scipy.io import loadmat
 
 from lumped.fom import SpecError, load_spec
 from lumped.fom.__main__ import main
 from lumped.fom.expr import ExpressionError, compile_expression
-from lumped.fom.model import FOMModel, Limits, Options
+from lumped.fom.model import LinearThermal, FOMModel, Limits, Options
 from lumped.fom.run import CHUNK, RAMP_MIN, RunOptions, SimData, _segments, _step, simulate
 from lumped.fom.spec import Param, check_spec
 
@@ -368,6 +369,29 @@ def test_thermal_cell_heats_under_load_and_relaxes_to_ambient(nmc30, tmp_path):
     k = np.searchsorted(t, 1200 + 4 * tau)
     assert abs(out["T"][k] - 25.0) < 0.05 * (out["T"][60] - 25.0)
     assert out["Tcell"].shape[1] == out["xLocs"]["Tcell"].size
+
+
+def test_linear_thermal_balances_heat_and_holds_a_fixed_environment(nmc30, tmp_path):
+    # One heat capacity C behind a resistance R to an environment fixed at 20 degC (the
+    # ambient input stays at 25 degC): C dT/dt = Q - (T - Tenv)/R.
+    spec = spec_from(nmc30, tmp_path)
+    R, C = 2.0, 600.0
+    lt = LinearThermal.from_dict({"n": 1, "A": {"i": [0], "j": [0], "v": [-1 / (R * C)]}, "B": [[1 / C, 1 / (R * C)]],
+                                  "cMean": [1.0], "dMean": [0.0, 0.0], "fixed": [293.15]})
+    with pytest.raises(ValueError):
+        LinearThermal(lt.A, lt.B, lt.c_mean, [1.0, 0.0], lt.fixed)   # the cell temperature may not follow Q directly
+    opts = RunOptions(model=Options(mesh=4, linear_thermal=lt))
+    t = np.arange(0.0, 3001, 10.0)
+    I = np.where(t < 1200, capacity(spec, "neg"), 0.0)
+    out = simulate(spec, {"time": t, "Iapp": I, "T": 25.0, "SOC0": 90}, opts)
+    th = out["thermal"]
+    assert th["T"].shape == (t.size,) and np.allclose(th["Tenv"], 20.0)
+    assert out["T"][0] == pytest.approx(20.0, abs=1e-3)       # starts at rest with its environment
+    assert out["T"][119] > 20.5                                # heated by the 1C pulse
+    stored = C * (out["T"][-1] - out["T"][0])
+    heat = np.sum(th["Q"][:-1] * np.diff(t))                     # the current holds over each sample period
+    balance = heat - np.trapz((out["T"] - 20.0) / R, t)
+    assert stored == pytest.approx(balance, rel=0.02)
 
 
 def test_command_line_writes_fomout(tmp_path):

@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pybamm
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 
 from ..base import msmr_exchange_current
 from .spec import CellSpec, Param, SpecError
@@ -60,6 +62,73 @@ class Limits:
 
 
 ELEMENT_KEYS = ("neg", "sep", "pos", "particle")
+THERMAL = "thermal"     # domain of a linear thermal model's states
+
+
+@dataclass
+class LinearThermal:
+    """
+    A linear cell thermal model the electrochemistry drives with its heat.
+
+    x' = A x + B u and Tcell = c_mean x + d_mean u, with u = [Q; Tenv]: the
+    cell's total heat [W] and its environment temperatures [K].
+
+    Parameters
+    ----------
+    A : sparse (n, n)
+        State matrix [1/s].
+    B : ndarray (n, 1 + nEnv)
+        Input matrix [K/J for Q; 1/s for each Tenv].
+    c_mean, d_mean : ndarray (n,), (1 + nEnv,)
+        The cell temperature the electrochemistry runs at (its d_mean[0] must be 0).
+    fixed : list of float or None, one per environment
+        A fixed environment temperature [K], or None to follow the ambient.
+
+    Notes
+    -----
+    Every row of [A, B[:, 1:]] sums to zero (heat flows by temperature
+    differences), so the model holds in kelvin as in degrees Celsius.
+    """
+    A: sp.csr_matrix
+    B: np.ndarray
+    c_mean: np.ndarray
+    d_mean: np.ndarray
+    fixed: list
+
+    def __post_init__(self):
+        n = self.A.shape[0]
+        self.B = np.atleast_2d(np.asarray(self.B, float)).reshape(n, -1)
+        self.c_mean = np.asarray(self.c_mean, float).ravel()
+        self.d_mean = np.asarray(self.d_mean, float).ravel()
+        ne = self.B.shape[1] - 1
+        if self.A.shape != (n, n) or self.c_mean.size != n or self.d_mean.size != ne + 1 or len(self.fixed) != ne:
+            raise ValueError("The linear thermal model's matrices do not agree in size.")
+        if self.d_mean[0] != 0:
+            raise ValueError("The cell temperature cannot depend on the heat directly (d_mean[0] must be 0).")
+
+    @property
+    def n(self) -> int:
+        return self.A.shape[0]
+
+    @classmethod
+    def from_dict(cls, d: dict) -> LinearThermal:
+        """From JSON: n, A as 0-based triplets {i, j, v}, B (n rows), cMean, dMean, fixed."""
+        n = int(d["n"])
+        a = d["A"]
+        A = sp.csr_matrix((np.asarray(a["v"], float), (np.asarray(a["i"], int), np.asarray(a["j"], int))), shape=(n, n))
+        fixed = [None if f is None else float(f) for f in np.atleast_1d(d.get("fixed", [])).tolist()]
+        return cls(A, np.asarray(d["B"], float), d["cMean"], d["dMean"], fixed)
+
+
+class _MatrixLaplacian(pybamm.FiniteVolume):
+    """The thermal domain's laplacian as a given state matrix (its states are not on a 1-D grid)."""
+
+    def __init__(self, A):
+        super().__init__()
+        self.A = A
+
+    def laplacian(self, symbol, discretised_symbol, boundary_conditions):
+        return pybamm.Matrix(self.A) @ discretised_symbol
 
 
 @dataclass
@@ -69,8 +138,12 @@ class Options:
 
     mesh is a coarsening preset (1-5); elements overrides its counts per
     region ('neg', 'sep', 'pos') and per particle ('particle').
+    thermal is the cell's own through-thickness thermal model (#general
+    thermal); linear_thermal is a linear model of the whole cell (e.g. a pouch
+    cell's plane) instead. At most one of them.
     """
     thermal: bool = False
+    linear_thermal: LinearThermal | None = None
     limits: Limits = field(default_factory=Limits)
     mesh: int = 1
     elements: dict = field(default_factory=dict)
@@ -83,6 +156,8 @@ class Options:
             if int(n) != n or not 2 <= n <= 1000:
                 raise ValueError(f"The {k} mesh needs a whole number of elements from 2 to 1000; got {n}.")
         self.elements = {k: int(n) for k, n in self.elements.items()}
+        if self.thermal and self.linear_thermal is not None:
+            raise ValueError("Choose the cell's thermal model or a linear thermal model, not both.")
 
 
 def _smooth_pos(x, k=CLAMP_SHARPNESS):
@@ -153,6 +228,8 @@ class FOMModel(pybamm.BaseModel):
         self._cell()
         if self.options.thermal:
             self._thermal()
+        if self.options.linear_thermal is not None:
+            self._linear_thermal()
         self._limits()
 
     # -- geometry ---------------------------------------------------------------
@@ -176,6 +253,8 @@ class FOMModel(pybamm.BaseModel):
     def default_geometry(self):
         g = {r: {self.x[r]: {"min": a, "max": b}} for r, (a, b) in self.xlim.items()}
         g.update({d: {r: {"min": 0, "max": 1}} for d, r in self.r.items()})
+        if self.options.linear_thermal is not None:
+            g[THERMAL] = {self.s_th: {"min": 0, "max": 1}}
         return g
 
     @property
@@ -183,7 +262,7 @@ class FOMModel(pybamm.BaseModel):
         # Uniform particle meshes: the surface-flux condition divides by surf(Ds), which
         # equals the finite-volume boundary-edge coefficient only on a uniform mesh, so
         # the particle then gains exactly the faradaic charge.
-        return {d: pybamm.Uniform1DSubMesh for d in list(self.regions) + list(self.r)}
+        return {d: pybamm.Uniform1DSubMesh for d in list(self.regions) + list(self.r) + self._thermal_domains}
 
     @property
     def default_var_pts(self):
@@ -191,11 +270,20 @@ class FOMModel(pybamm.BaseModel):
         n = self.options.elements
         pts = {self.x[r]: n.get(r, MESH["region"][k]) for r in self.regions}
         pts.update({r: n.get("particle", MESH["radial"][k]) for r in self.r.values()})
+        if self.options.linear_thermal is not None:
+            pts[self.s_th] = self.options.linear_thermal.n
         return pts
 
     @property
     def default_spatial_methods(self):
-        return {d: pybamm.FiniteVolume() for d in list(self.regions) + list(self.r)}
+        m = {d: pybamm.FiniteVolume() for d in list(self.regions) + list(self.r)}
+        if self.options.linear_thermal is not None:
+            m[THERMAL] = _MatrixLaplacian(self.options.linear_thermal.A)
+        return m
+
+    @property
+    def _thermal_domains(self):
+        return [THERMAL] if self.options.linear_thermal is not None else []
 
     # -- parameters -------------------------------------------------------------
 
@@ -213,17 +301,36 @@ class FOMModel(pybamm.BaseModel):
     # -- temperature and current ------------------------------------------------
 
     def _temperature(self):
+        lt = self.options.linear_thermal
         if self.options.thermal:
             self.T = {r: pybamm.Variable(f"T_{r} [K]", domain=r) for r in self.regions}
             self.Tc = pybamm.concatenation(*self.T.values())
+        elif lt is not None:
+            # States on a uniform grid over s in [0, 1]: the node values of a vector are
+            # its interpolant at the node centres, and an integral over s is their mean.
+            self.s_th = pybamm.SpatialVariable("s_thermal", domain=[THERMAL], coord_sys="cartesian")
+            self.Tth = pybamm.Variable("T_thermal [K]", domain=THERMAL)
+            self.Tenv = [self.Tamb if f is None else pybamm.Scalar(f) for f in lt.fixed]
+            # The cell temperature is an algebraic variable: the electrochemistry then reads one
+            # value, not every thermal state, and the Jacobian stays sparse.
+            self.Tc = pybamm.Variable("Tcell [K]")
+            self.T = {r: self.Tc for r in self.regions}
         else:
             self.T = {r: self.Tamb for r in self.regions}
             self.Tc = self.Tamb
 
+    def _on_thermal(self, values):
+        """A vector of the thermal states' length as an expression on the thermal domain."""
+        n = self.options.linear_thermal.n
+        if n == 1:                                       # an interpolant needs two points
+            return pybamm.PrimaryBroadcast(pybamm.Scalar(float(np.asarray(values).ravel()[0])), THERMAL)
+        nodes = (np.arange(n) + 0.5) / n
+        return pybamm.Interpolant(nodes, np.asarray(values, float), self.s_th, interpolator="linear", extrapolate=True)
+
     def _Tp(self, e, i):
         """Temperature in a particle domain."""
         if not self.options.thermal:
-            return self.Tamb
+            return self.T[e]
         return pybamm.PrimaryBroadcast(self.T[e], self._pdom(e, i))
 
     def _current(self):
@@ -520,7 +627,7 @@ class FOMModel(pybamm.BaseModel):
 
     def _T_at_cc(self):
         if not self.options.thermal:
-            return self.Tamb
+            return self.T[self.regions[-1]]
         return pybamm.boundary_value(self.Tc, "right")
 
     # -- thermal model ----------------------------------------------------------
@@ -530,13 +637,22 @@ class FOMModel(pybamm.BaseModel):
         kD = self._const("kD", thetae, T)
         return kD * self._const("t0mNorm", thetae, T) if self._has("const", "t0mNorm") else kD
 
-    def _thermal(self):
-        T, regions = self.T, self.regions
-        cat = lambda d: pybamm.concatenation(*[_on(d[r], r) for r in regions])  # noqa: E731
-        Rth = cat({r: self._p(r, "Rth").expr(0.5, T[r]) for r in regions})
-        Cth = cat({r: self._p(r, "Cth").expr(0.5, T[r]) for r in regions})
+    def _heat(self):
+        """
+        Heat the cell generates.
+
+        Returns
+        -------
+        q : dict
+            Heat per unit x~ in each region [W]: reaction, entropic, ohmic.
+        contact : expression
+            Half the contact-resistance heat, one share at each current collector [W].
+        foil : expression
+            The foil's reaction heat (half cell; 0 otherwise) [W].
+        """
+        T = self.T
         q = {}
-        for r in regions:
+        for r in self.regions:
             gphie = pybamm.grad(self.phie_r[r])
             kD = self._kD_eff(self.thetae_r[r], T[r])
             kappa = self._p(r, "kappa").expr(self.thetae_r[r], T[r])
@@ -551,21 +667,48 @@ class FOMModel(pybamm.BaseModel):
                 q[r] = Qi + Qr + Qs + Qe
             else:
                 q[r] = Qe
+        Tcc = self._T_at_cc()
+        contact = 0.5 * self.Iapp ** 2 * self._const("Rc", 0.5, Tcc) if self._has("const", "Rc") else 0
+        foil = self.foil["ifdl"] * self.foil["eta"] if self.half else 0
+        return q, contact, foil
+
+    def _thermal(self):
+        T, regions = self.T, self.regions
+        cat = lambda d: pybamm.concatenation(*[_on(d[r], r) for r in regions])  # noqa: E731
+        Rth = cat({r: self._p(r, "Rth").expr(0.5, T[r]) for r in regions})
+        Cth = cat({r: self._p(r, "Cth").expr(0.5, T[r]) for r in regions})
+        q, RcHalf, foil = self._heat()
         Qdot = cat(q)
         self.rhs[self.Tc] = (pybamm.div(pybamm.grad(self.Tc) / Rth) + Qdot) / Cth
         if not self._has("const", "Rthse"):
             raise SpecError("The thermal model needs const Rthse.")
         TL, TR = pybamm.boundary_value(self.Tc, "left"), pybamm.boundary_value(self.Tc, "right")
-        RcHalf = 0.5 * self.Iapp ** 2 * self._const("Rc", 0.5, TR) if self._has("const", "Rc") else 0
-        gL = -(TL - self.Tamb) / self._const("Rthse", 0.5, TL) + RcHalf
+        gL = -(TL - self.Tamb) / self._const("Rthse", 0.5, TL) + RcHalf + foil
         gR = -(TR - self.Tamb) / self._const("Rthse", 0.5, TR) + RcHalf
-        if self.half:
-            gL = gL + self.foil["ifdl"] * self.foil["eta"]
         self.boundary_conditions[self.Tc] = {
             "left": (-gL * pybamm.boundary_value(Rth, "left"), "Neumann"),
             "right": (gR * pybamm.boundary_value(Rth, "right"), "Neumann"),
         }
         self.initial_conditions[self.Tc] = pybamm.Scalar(self.T0)
+
+    def _linear_thermal(self):
+        """The linear thermal model, driven by the cell's total heat and its environments."""
+        lt = self.options.linear_thermal
+        q, contact, foil = self._heat()
+        # The heat is algebraic too, so each thermal state reads one value (sparse Jacobian).
+        self.Qheat = pybamm.Variable("Qheat [W]")
+        Q = sum(pybamm.Integral(q[r], self.x[r]) for r in self.regions) + 2 * contact + foil
+        self.algebraic[self.Qheat] = self.Qheat - Q
+        u = [self.Qheat] + self.Tenv
+        source = sum(self._on_thermal(lt.B[:, j]) * u[j] for j in range(len(u)) if np.any(lt.B[:, j]))
+        self.rhs[self.Tth] = pybamm.laplacian(self.Tth) + source
+        mean = pybamm.Integral(self._on_thermal(lt.n * lt.c_mean) * self.Tth, self.s_th)
+        self.algebraic[self.Tc] = self.Tc - (mean + sum(d * T for d, T in zip(lt.d_mean[1:], self.Tenv)))
+        T0 = np.array([self.T0 if f is None else f for f in lt.fixed])
+        x0 = spla.spsolve(-lt.A.tocsc(), lt.B[:, 1:] @ T0)     # rest at the starting environments
+        self.initial_conditions[self.Tth] = self._on_thermal(x0)
+        self.initial_conditions[self.Tc] = pybamm.Scalar(float(lt.c_mean @ x0 + lt.d_mean[1:] @ T0))
+        self.initial_conditions[self.Qheat] = pybamm.Scalar(0.0)
 
     # -- charge limits ----------------------------------------------------------
 
