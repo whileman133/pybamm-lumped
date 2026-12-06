@@ -32,6 +32,7 @@ CLAMP_SHARPNESS = 50.0  # the theta_e limit's current cut: smooth clamp to [0, 1
 CLAMP_OFFSET = 5 / CLAMP_SHARPNESS   # the clamp's shift, so a zero cut leaves the current at its demand
 LIMIT_SLACK = 1e-6      # how far past its start an inactive limit engages [V, or theta_e]
 RDL_MIN = 1e-6          # smallest nonzero series double-layer resistance [Ohm]
+DT_FD = 0.01            # half-step of the central difference d(theta)/dT of an MSMR particle [K]
 
 
 @dataclass
@@ -220,6 +221,7 @@ class FOMModel(pybamm.BaseModel):
         self._spatial()
         self._temperature()
         self._current()
+        self.T_start = self._start_temperature()
         self._ocp_at_start()
         self._electrodes()
         self._electrolyte()
@@ -318,6 +320,36 @@ class FOMModel(pybamm.BaseModel):
         else:
             self.T = {r: self.Tamb for r in self.regions}
             self.Tc = self.Tamb
+        self._temperature_rate()
+
+    def _temperature_rate(self):
+        """
+        dT/dt in each region [K/s], which MSMR particles need to keep their lithium.
+
+        Notes
+        -----
+        * Ambient: the input ramp's rate (a step between segments is the runner's).
+        * A thermal model: algebraic variables its equations set.
+        * Without an MSMR particle, no variables are made.
+        """
+        self.msmr_particles = []
+        self.dTc = None
+        msmr = any(self._is_msmr(e, i) for e in self.electrodes for i in range(len(self.spec[e].materials)))
+        if self.options.thermal and msmr:
+            self.dT = {r: pybamm.Variable(f"dT/dt_{r} [K/s]", domain=r) for r in self.regions}
+            self.dTc = pybamm.concatenation(*self.dT.values())
+        elif self.options.linear_thermal is not None and msmr:
+            self.dTc = pybamm.Variable("dTcell/dt [K/s]")
+            self.dT = {r: self.dTc for r in self.regions}
+        else:
+            rate = pybamm.InputParameter("dTamb/dt [K/s]")
+            self.dT = {r: rate for r in self.regions}
+
+    def _dTp(self, e, i):
+        """dT/dt in a particle domain."""
+        if not self.options.thermal:
+            return self.dT[e]
+        return pybamm.PrimaryBroadcast(self.dT[e], self._pdom(e, i))
 
     def _on_thermal(self, values):
         """A vector of the thermal states' length as an expression on the thermal domain."""
@@ -341,18 +373,42 @@ class FOMModel(pybamm.BaseModel):
 
     # -- initial state ----------------------------------------------------------
 
+    def _start_temperature(self) -> float:
+        """The cell temperature at t = 0 [K]: T0, or a linear thermal model at rest with its environments."""
+        lt = self.options.linear_thermal
+        if lt is None:
+            return self.T0
+        Tenv0 = np.array([self.T0 if f is None else f for f in lt.fixed])
+        self._thermal_x0 = spla.spsolve(-lt.A.tocsc(), lt.B[:, 1:] @ Tenv0)
+        return float(lt.c_mean @ self._thermal_x0 + lt.d_mean[1:] @ Tenv0)
+
+    def _gallery_potential(self, e, theta, U):
+        """The potential whose galleries hold theta at the starting temperature (Newton from U)."""
+        T = self.T_start
+        U0, X, w = (np.ravel(self._p(e, n, 0)(0.5, T)) for n in ("U0", "X", "omega"))
+        f = self.F / (self.R * T)
+        for _ in range(50):
+            g = np.exp(np.clip((U - U0) * f / w, -700, 700))
+            err = theta - np.sum(X / (1 + g))
+            U -= err / np.sum(f * X * g / w / (1 + g) ** 2)
+            if abs(err) < 1e-14:
+                break
+        return float(U)
+
     def _ocp_at_start(self):
-        """Electrode equilibrium potentials and particle states at z0 (genFOM UocpBlend, soc maps)."""
+        """Electrode equilibrium potentials and particle states at z0 and the starting temperature."""
         self.U0 = {}
         self.theta_init = {}
         for e in self.electrodes:
             mats = self.spec[e].materials
-            th = [float(np.squeeze(m["soc"](self.z0, self.T0))) for m in mats]
+            th = [float(np.squeeze(m["soc"](self.z0, self.T_start))) for m in mats]
             self.theta_init[e] = th
             if len(mats) == 1:
-                U = float(np.squeeze(mats[0]["Uocp"](th[0], self.spec.Tref)))
+                U = float(np.squeeze(mats[0]["Uocp"](th[0], self.T_start)))
+                if self._is_msmr(e, 0):
+                    U = self._gallery_potential(e, th[0], U)
             else:
-                U = float(np.squeeze(self._p(e, "Ueq")(self.z0, self.T0)))
+                U = float(np.squeeze(self._p(e, "Ueq")(self.z0, self.T_start)))
             self.U0[e] = U
         if self.half:
             self.U0["neg"] = 0.0
@@ -455,12 +511,17 @@ class FOMModel(pybamm.BaseModel):
                 Dc = P("Dsref", 0.5, Tp) * (fp * theta * (1 - theta) * (-1 / dthdU)) ** mD * dthdU
             else:
                 Dc = P("Ds", theta, Tp) * dthdU
-            self.rhs[Us] = pybamm.div(Dc * pybamm.grad(Us)) / dthdU
+            # dtheta/dt = dtheta/dU*dU/dt + dtheta/dT*dT/dt: the T term keeps the lithium as T changes.
+            dTh = DT_FD
+            dthdT = (sum(gallery(Us, j, F / (R * (Tp + dTh)), Tp + dTh)[1] for j in range(J))
+                     - sum(gallery(Us, j, F / (R * (Tp - dTh)), Tp - dTh)[1] for j in range(J))) / (2 * dTh)
+            self.rhs[Us] = (pybamm.div(Dc * pybamm.grad(Us)) - dthdT * self._dTp(e, i)) / dthdU
             self.boundary_conditions[Us] = {
                 "left": (pybamm.Scalar(0), "Neumann"),
                 "right": (-i_f / (10800 * Qabs) / pybamm.surf(Dc), "Neumann"),
             }
             self.initial_conditions[Us] = pybamm.Scalar(self.U0[e])
+            self.msmr_particles.append({"U": Us, "theta": theta, "dthdU": dthdU})
             m.update(state=Us, theta=theta, Uss=Uss)
             Uss0 = self.U0[e]
         else:
@@ -489,7 +550,7 @@ class FOMModel(pybamm.BaseModel):
             th0 = self.theta_init[e][i]
             self.initial_conditions[th] = pybamm.Scalar(th0)
             m.update(state=th, theta=th, Uss=Uss)
-            Uss0 = float(np.squeeze(self._p(e, "Uocp", i)(th0, self.T0)))
+            Uss0 = float(np.squeeze(self._p(e, "Uocp", i)(th0, self.T_start)))
         idl = self._double_layer(f"{e}{i + 1}", phise - Rf * ifdl, ifdl, i_f, P("Rdl", thetass), P("Cdl", thetass),
                                  Uss0, self._p(e, "Rdl", i), self._p(e, "Cdl", i))
         self.initial_conditions[ifdl] = pybamm.Scalar(0)
@@ -679,7 +740,13 @@ class FOMModel(pybamm.BaseModel):
         Cth = cat({r: self._p(r, "Cth").expr(0.5, T[r]) for r in regions})
         q, RcHalf, foil = self._heat()
         Qdot = cat(q)
-        self.rhs[self.Tc] = (pybamm.div(pybamm.grad(self.Tc) / Rth) + Qdot) / Cth
+        rate = (pybamm.div(pybamm.grad(self.Tc) / Rth) + Qdot) / Cth
+        if self.dTc is None:
+            self.rhs[self.Tc] = rate
+        else:
+            self.rhs[self.Tc] = self.dTc
+            self.algebraic[self.dTc] = self.dTc - rate
+            self.initial_conditions[self.dTc] = pybamm.Scalar(0.0)
         if not self._has("const", "Rthse"):
             raise SpecError("The thermal model needs const Rthse.")
         TL, TR = pybamm.boundary_value(self.Tc, "left"), pybamm.boundary_value(self.Tc, "right")
@@ -702,12 +769,16 @@ class FOMModel(pybamm.BaseModel):
         u = [self.Qheat] + self.Tenv
         source = sum(self._on_thermal(lt.B[:, j]) * u[j] for j in range(len(u)) if np.any(lt.B[:, j]))
         self.rhs[self.Tth] = pybamm.laplacian(self.Tth) + source
+        if self.dTc is not None:
+            ramp = pybamm.InputParameter("dTamb/dt [K/s]")
+            dTenv = sum(d * ramp for d, f in zip(lt.d_mean[1:], lt.fixed) if f is None)
+            rate = pybamm.Integral(self._on_thermal(lt.n * lt.c_mean) * self.rhs[self.Tth], self.s_th) + dTenv
+            self.algebraic[self.dTc] = self.dTc - rate
+            self.initial_conditions[self.dTc] = pybamm.Scalar(0.0)
         mean = pybamm.Integral(self._on_thermal(lt.n * lt.c_mean) * self.Tth, self.s_th)
         self.algebraic[self.Tc] = self.Tc - (mean + sum(d * T for d, T in zip(lt.d_mean[1:], self.Tenv)))
-        T0 = np.array([self.T0 if f is None else f for f in lt.fixed])
-        x0 = spla.spsolve(-lt.A.tocsc(), lt.B[:, 1:] @ T0)     # rest at the starting environments
-        self.initial_conditions[self.Tth] = self._on_thermal(x0)
-        self.initial_conditions[self.Tc] = pybamm.Scalar(float(lt.c_mean @ x0 + lt.d_mean[1:] @ T0))
+        self.initial_conditions[self.Tth] = self._on_thermal(self._thermal_x0)
+        self.initial_conditions[self.Tc] = pybamm.Scalar(self.T_start)
         self.initial_conditions[self.Qheat] = pybamm.Scalar(0.0)
 
     # -- charge limits ----------------------------------------------------------

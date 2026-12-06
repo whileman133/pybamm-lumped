@@ -181,7 +181,10 @@ What the model covers:
   material's OCP and slope come from its galleries, exact at every temperature.
 - Explicit or Baker–Verbrugge solid diffusivity (stretched by `mD` when given:
   Ds = Dsref·(f·θ(1−θ)·|dU/dθ|)^mD), for standard and MSMR materials alike (an MSMR
-  particle's flux in U is Ds·dθ/dU·∇U).
+  particle's flux in U is Ds·dθ/dU·∇U). Its state is U, and θ(U, T) depends on T,
+  so the particle equation carries ∂θ/∂T·dT/dt and the runner re-solves U for each
+  node's θ at a step in the ambient: the lithium holds as the temperature changes.
+  The particles start at the OCP of the cell's starting temperature.
 - Each material's kinetics apart from its OCP: MSMR (a k0 and α per gallery) or
   Butler–Volmer (one k0, which may vary with the surface stoichiometry, and one α),
   as the file's `kinetics` list for each electrode says; a file without it uses
@@ -206,7 +209,8 @@ Validation and differences from COMSOL:
   matches the stored COMSOL run to 1.5 mV RMS in voltage and 0.06 mV RMS in φse
   at the separator. It runs in 20 s at the finest mesh, against COMSOL's 125 s.
 - The tests check charge conservation for each topology, that a blend of two
-  identical half-size materials equals the single material, that the flux form
+  identical half-size materials equals the single material, that an MSMR cell at rest
+  keeps its SOC through a temperature step and a ramp, that the flux form
   with unit transference equals the legacy form, that an MSMR material given
   the Baker–Verbrugge Ds(θ) explicitly matches one given Dsref, that a stretch of 1
   is plain Baker–Verbrugge, and that Butler–Volmer on MSMR galleries, with k0(θ)

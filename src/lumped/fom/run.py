@@ -156,6 +156,7 @@ def simulate(spec: CellSpec, sim: SimData | dict, opts: RunOptions | None = None
     mesh = pybamm.Mesh(model.default_geometry, model.default_submesh_types, model.default_var_pts)
     disc = pybamm.Discretisation(mesh, model.default_spatial_methods)
     outvars = _register_outputs(model)
+    held = _register_msmr(model)
     disc.process_model(model)
     rtol, atol = TOLERANCES[opts.tolerances]
     solver_opts = {"max_step_size": float(opts.max_step)} if opts.max_step > 0 else {}
@@ -201,6 +202,8 @@ def simulate(spec: CellSpec, sim: SimData | dict, opts: RunOptions | None = None
                 inputs["soc on"] = float(armed)
             inputs.update({f"mode {n}": float(n == mode) for n in modes})
             inputs.update(limit_slacks(model, state, inputs, modes))
+            if held:
+                state = _hold_lithium(state, model, inputs, held)
             ts_want = np.minimum(tq[tq + TSHIFT > t + 1e-12] + TSHIFT, tb)
             t_interp = np.unique(np.concatenate([[0.0], ts_want - t, [tb - t]]))
             key = (Ides, Tamb + dTdt * offset, dTdt, mode)
@@ -341,6 +344,51 @@ def limit_slacks(model, state, inputs, modes):
             g = float(e.expression.evaluate(state.t[-1], y, inputs=free))
             slacks[f"slack {n}"] = LIMIT_SLACK + max(0.0, -g)
     return slacks
+
+
+def _register_msmr(model: FOMModel) -> list:
+    """
+    Name each MSMR particle's theta and dtheta/dU for the runner (before discretisation).
+
+    Only an ambient temperature can step, so only then are there any.
+    """
+    if model.options.thermal or model.options.linear_thermal is not None:
+        return []
+    names = []
+    for k, p in enumerate(model.msmr_particles):
+        model.variables[f"msmr{k} theta"] = p["theta"]
+        model.variables[f"msmr{k} dtheta/dU"] = p["dthdU"]
+        names.append((p["U"], f"msmr{k} theta", f"msmr{k} dtheta/dU"))
+    return names
+
+
+def _hold_lithium(state, model, inputs, held):
+    """
+    The state with each MSMR particle's U re-solved for its theta at a stepped temperature.
+
+    Notes
+    -----
+    * The particle's state is U, and theta(U, T) depends on T: a step in the ambient
+      at a fixed U would add or remove lithium.
+    * Newton's method on theta(U, T_new) = theta(U, T_old), node by node.
+    """
+    if state is None:
+        return state
+    old = state.all_inputs[-1]
+    t = float(state.t[-1])
+    T = lambda d: d["Tamb [K]"] + d["dTamb/dt [K/s]"] * t  # noqa: E731
+    if abs(T(inputs) - T(old)) < 1e-9:
+        return state
+    y = state.all_ys[-1][:, -1].copy()
+    for U, th, dth in held:
+        sl = model.y_slices[U][0]
+        want = model.variables[th].evaluate(t, y, inputs=old).ravel()
+        for _ in range(50):
+            err = want - model.variables[th].evaluate(t, y, inputs=inputs).ravel()
+            y[sl] += err / model.variables[dth].evaluate(t, y, inputs=inputs).ravel()
+            if np.max(np.abs(err)) < 1e-13:
+                break
+    return pybamm.Solution(state.t[-1:], y[:, None], model, old, termination="final time")
 
 
 def _carrier(sol, model, inputs):

@@ -137,6 +137,17 @@ def test_charge_is_conserved(make, nmc30, tmp_path):
     assert np.all(np.isfinite(out["Vcell"]))
 
 
+def test_msmr_lithium_is_conserved_as_the_temperature_changes():
+    """At rest, from 10 degC through a jump to 40 degC and a ramp back: the SOC holds its start."""
+    spec = load_spec(MSMR)
+    t = np.arange(0.0, 601.0, 10.0)
+    T = np.where(t < 200, 10.0, 40.0 - np.clip(t - 300, 0, None) / 10)
+    out = simulate(spec, {"time": t, "Iapp": np.zeros(t.size), "T": T, "SOC0": 50}, RunOptions(model=Options(mesh=4)))
+    assert out["termination"] == "final time"
+    assert out["SOC"][0] == pytest.approx(0.5, abs=1e-9)
+    np.testing.assert_allclose(out["SOC"], 0.5, atol=2e-5)   # the integrator's tolerance; 1e-2 without the T term
+
+
 def test_a_vanishing_series_dl_resistance_still_solves(nmc30, tmp_path):
     d = copy.deepcopy(nmc30)
     d["regions"]["neg"]["materials"][0]["Rdl"]["value"] = 1e-11
